@@ -3512,7 +3512,8 @@ static int command_migration(Project *project, int argc, char **argv)
         }
     }
     version[length] = '\0';
-    if (length == 0 || strspn(version, "0123456789") != length) {
+    if (length == 0 || strlen(option) >= sizeof(version) ||
+        strspn(version, "0123456789") != length) {
         fprintf(stderr, "mrsk: invalid migration version '%s'\n", option);
         status = 2;
         goto done;
