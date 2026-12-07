@@ -68,10 +68,15 @@ typedef struct {
     Command run;
 } CommandEntry;
 
+#ifndef MRSK_VERSION
+#define MRSK_VERSION "dev"
+#endif
+
 static void usage(FILE *stream)
 {
     fprintf(stream,
             "Usage:\n"
+            "  mrsk version\n"
             "  mrsk configure\n"
             "  mrsk clone <github-repository-url>\n"
             "  mrsk redmine [--show]\n"
@@ -3651,6 +3656,11 @@ int main(int argc, char **argv)
     if (argc < 2 || strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0) {
         usage(argc < 2 ? stderr : stdout);
         return argc < 2 ? 2 : 0;
+    }
+    if (strcmp(argv[1], "version") == 0 || strcmp(argv[1], "--version") == 0 ||
+        strcmp(argv[1], "-v") == 0) {
+        printf("mrsk %s\n", MRSK_VERSION);
+        return 0;
     }
     if (argc == 4 && strcmp(argv[1], "__worktree-target-branch-updater-run") == 0) {
         char *const command[] = {
