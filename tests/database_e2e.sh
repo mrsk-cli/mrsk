@@ -247,7 +247,9 @@ EOF
     > "$tmp/migration.out" 2>&1
 grep -qx "rails db:migrate:down VERSION=20270201000000 in $project/main" "$tmp/migration.out"
 grep -q 'branch_only present' "$tmp/migration.out"
-grep -q "using $project/dbst-wt/db/migrate/20270201000000_branch_only.rb" "$tmp/migration.out"
+# git lists worktrees by physical path (/private/var/... on macOS).
+grep -q "using $(cd "$project" && pwd -P)/dbst-wt/db/migrate/20270201000000_branch_only.rb" \
+    "$tmp/migration.out"
 test ! -e "$project/main/db/migrate/20270201000000_branch_only.rb"
 (cd "$project/main" && "$MRSK_BIN" migration up --version=20260801000000) > "$tmp/migration.out"
 grep -qx "rails db:migrate:up VERSION=20260801000000 in $project/main" "$tmp/migration.out"
