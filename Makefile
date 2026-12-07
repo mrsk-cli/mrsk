@@ -2,6 +2,8 @@ CC ?= cc
 CFLAGS ?= -O2
 CFLAGS += -std=c11 -Wall -Wextra -Wpedantic -Werror
 PREFIX ?= /usr/local
+# Release builds pass MRSK_VERSION; a Git checkout uses its tag; anything else prints "dev".
+MRSK_VERSION ?= $(patsubst v%,%,$(shell test -e .git && git describe --tags --always --dirty 2>/dev/null))
 CHROME_EXTENSION_SRC := chrome-redmine-links
 CHROME_EXTENSION_DIST := dist/chrome-redmine-links
 UPDATER_APP_NAME := Worktree Target Branch Updater
@@ -17,7 +19,7 @@ OCR_SOURCES := $(shell find $(OCR_DIR) -type f)
 all: mrsk dist/ocr
 
 mrsk: src/mrsk.c
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ $<
+	$(CC) $(CPPFLAGS) $(if $(MRSK_VERSION),-DMRSK_VERSION='"$(MRSK_VERSION)"') $(CFLAGS) $(LDFLAGS) -o $@ $<
 
 dist/ocr: $(OCR_SOURCES)
 	install -d dist

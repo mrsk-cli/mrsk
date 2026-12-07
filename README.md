@@ -296,6 +296,7 @@ for a single project.
 
 | Command | Purpose |
 | --- | --- |
+| `mrsk version` (`--version`, `-v`) | Print the installed version |
 | `mrsk configure` | Edit the configuration in Vim |
 | `mrsk clone https://github.com/basecamp/fizzy` | Clone a GitHub repository and register the project; SSH URLs work too |
 | `mrsk [project] new [-d] <branch>` | Create a sibling worktree; optionally copy its databases |

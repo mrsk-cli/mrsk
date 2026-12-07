@@ -10,7 +10,7 @@ case "$architecture" in amd64|arm64) ;; *) exit 1 ;; esac
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT INT TERM
 package="$tmp/package"
-make mrsk dist/ocr
+make mrsk dist/ocr MRSK_VERSION="$version"
 install -d "$package/DEBIAN" "$package/usr/bin" "$package/usr/lib/mrsk" \
     "$package/usr/share/doc/mrsk" "$tmp/debian" dist/deb
 install -m 0755 packaging/deb/mrsk "$package/usr/bin/mrsk"

@@ -28,6 +28,9 @@ PATH="$tmp/bin:$PATH"
 export PATH
 
 "$MRSK_BIN" --help | grep -q "  mrsk configure"
+for flag in version --version -v; do
+    "$MRSK_BIN" "$flag" | grep -Eq '^mrsk [^ ]+$'
+done
 "$MRSK_BIN" configure
 test -d "$HOME/.mrsk"
 test "$(cat "$VIM_LOG")" = "$HOME/.mrsk/config.yml"

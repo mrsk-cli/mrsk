@@ -21,7 +21,7 @@ sha256sums=('869015ca1b8fe28d3a4e723636058bd3f9bf7bef9e872583b5c8aeeebe3a3227')
 build() {
     cd "${pkgname}-${pkgver}"
     # The release Makefile does not pass CPPFLAGS or LDFLAGS through.
-    ${CC:-cc} $CPPFLAGS $CFLAGS -std=c11 -Wall -Wextra -Wpedantic $LDFLAGS \
+    ${CC:-cc} $CPPFLAGS -DMRSK_VERSION="\"$pkgver\"" $CFLAGS -std=c11 -Wall -Wextra -Wpedantic $LDFLAGS \
         -o mrsk src/mrsk.c
     export GOPATH="${srcdir}/go" GOCACHE="${srcdir}/go-build" GOTOOLCHAIN=local
     install -d dist
