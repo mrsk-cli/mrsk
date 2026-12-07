@@ -237,6 +237,33 @@ yellow=$(printf '\033[33m')
 reset=$(printf '\033[0m')
 grep -qF "  down    ${yellow}2027_02_01_000000${reset}  Branch only " "$tmp/dbst-wt.out"
 test "$(grep -cF "$yellow" "$tmp/dbst-wt.out")" = 1
+cat > "$project/main/bin/rails" <<'EOF'
+#!/bin/sh
+echo "rails $@ in $(pwd)"
+ls db/migrate | grep -q branch_only && echo "branch_only present"
+exit 0
+EOF
+(cd "$project/main" && "$MRSK_BIN" migration down --version=2027_02_01_000000) \
+    > "$tmp/migration.out" 2>&1
+grep -qx "rails db:migrate:down VERSION=20270201000000 in $project/main" "$tmp/migration.out"
+grep -q 'branch_only present' "$tmp/migration.out"
+grep -q "using $project/dbst-wt/db/migrate/20270201000000_branch_only.rb" "$tmp/migration.out"
+test ! -e "$project/main/db/migrate/20270201000000_branch_only.rb"
+(cd "$project/main" && "$MRSK_BIN" migration up --version=20260801000000) > "$tmp/migration.out"
+grep -qx "rails db:migrate:up VERSION=20260801000000 in $project/main" "$tmp/migration.out"
+(cd "$project/main" && "$MRSK_BIN" migration up) > "$tmp/migration.out"
+grep -qx "rails db:migrate in $project/main" "$tmp/migration.out"
+printf '20270201000000\n' > "$PSQL_VERSIONS"
+(cd "$project/main" && "$MRSK_BIN" migration down) > "$tmp/migration.out" 2>&1
+grep -qx "rails db:migrate:down VERSION=20270201000000 in $project/main" "$tmp/migration.out"
+grep -q 'ORDER BY length(version) DESC, version DESC LIMIT 1' "$PSQL_LOG"
+if (cd "$project/main" && "$MRSK_BIN" migration down --version=20990101000000) \
+    2>"$tmp/migration.out"; then
+    echo "expected migration down to fail for a missing version" >&2
+    exit 1
+fi
+grep -q 'no migration 20990101000000 in any worktree' "$tmp/migration.out"
+git -C "$project/main" checkout -q bin/rails
 git -C "$project/main" worktree remove --force "$project/dbst-wt"
 git init -q "$tmp/other"
 for dir in "$HOME" "$tmp/other"; do

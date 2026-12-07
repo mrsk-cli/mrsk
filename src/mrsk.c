@@ -86,6 +86,7 @@ static void usage(FILE *stream)
             "  mrsk [<project>] updater <start|stop|status|run>\n"
             "  mrsk [<project>] bump-migration-version\n"
             "  mrsk [<project>] dbst [--full]\n"
+            "  mrsk [<project>] migration <up|down> [--version=<version>]\n"
             "  mrsk [<project>] prune [--force]\n"
             "  mrsk [<project>] list\n");
 }
@@ -796,7 +797,7 @@ static bool reserved_project_name(const char *name)
         "--help", "-h", "__worktree-target-branch-updater-run",
         "configure", "clone", "redmine", "review", "rails-schema-confl", "shell-init",
         "new", "open", "remove", "delete_all", "updater", "list",
-        "bump-migration-version", "dbst", "prune"
+        "bump-migration-version", "dbst", "migration", "prune"
     };
     for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
         if (strcmp(name, names[i]) == 0) {
@@ -3383,6 +3384,179 @@ done:
     return status;
 }
 
+/* Returns db/migrate/<version>_*.rb under rails, or NULL. */
+static char *migration_file(const char *rails, const char *version)
+{
+    char *migrate = join_path(rails, "db/migrate");
+    DIR *dir = migrate != NULL ? opendir(migrate) : NULL;
+    size_t length = strlen(version);
+    char *result = NULL;
+    struct dirent *entry;
+    while (dir != NULL && result == NULL && (entry = readdir(dir)) != NULL) {
+        const char *file = entry->d_name;
+        size_t file_length = strlen(file);
+        if (strncmp(file, version, length) == 0 && file[length] == '_' &&
+            file_length > length + 3 && strcmp(file + file_length - 3, ".rb") == 0) {
+            result = join_path(migrate, file);
+        }
+    }
+    if (dir != NULL) {
+        closedir(dir);
+    }
+    free(migrate);
+    return result;
+}
+
+/* Looks for the migration in every worktree of the checkout's repository. */
+static char *worktree_migration_file(const Project *project, char *checkout, const char *version)
+{
+    FILE *output = tmpfile();
+    char *const git[] = {"git", "-C", checkout, "worktree", "list", "--porcelain", NULL};
+    char *line = NULL;
+    size_t capacity = 0;
+    char *result = NULL;
+    if (output != NULL && run_process_with_output(git, false, output) == 0) {
+        rewind(output);
+        while (result == NULL && getline(&line, &capacity, output) != -1) {
+            line[strcspn(line, "\n")] = '\0';
+            if (strncmp(line, "worktree ", 9) == 0) {
+                char *rails = rails_path(project, line + 9);
+                result = rails != NULL ? migration_file(rails, version) : NULL;
+                free(rails);
+            }
+        }
+    }
+    free(line);
+    if (output != NULL) {
+        fclose(output);
+    }
+    return result;
+}
+
+static char *latest_applied_version(const char *rails)
+{
+    char *url = project_database_url(rails, development);
+    FILE *output = tmpfile();
+    char line[64];
+    char *result = NULL;
+    if (url == NULL) {
+        fprintf(stderr,
+                "mrsk: no development database found in DATABASE_URL, .env or config/database.yml\n");
+    } else if (output != NULL) {
+        char *const psql[] = {
+            "psql", url, "-X", "-q", "-A", "-t", "-v", "ON_ERROR_STOP=1", "-c",
+            "SELECT version FROM schema_migrations ORDER BY length(version) DESC, version DESC LIMIT 1",
+            NULL
+        };
+        if (run_process_with_output(psql, false, output) == 0) {
+            rewind(output);
+            if (fgets(line, sizeof(line), output) != NULL && trim(line)[0] != '\0') {
+                result = strdup(trim(line));
+            } else {
+                fprintf(stderr, "mrsk: no applied migrations\n");
+            }
+        }
+    }
+    if (output != NULL) {
+        fclose(output);
+    }
+    free(url);
+    return result;
+}
+
+/* Runs db:migrate:up/down in this checkout. When the migration file is only in
+ * another worktree (dbst shows NO FILE), it is copied in for the run. */
+static int command_migration(Project *project, int argc, char **argv)
+{
+    bool up = argc >= 1 && strcmp(argv[0], "up") == 0;
+    bool down = argc >= 1 && strcmp(argv[0], "down") == 0;
+    const char *option = argc == 2 && strncmp(argv[1], "--version=", 10) == 0 ? argv[1] + 10 : NULL;
+    if ((!up && !down) || argc != (option != NULL ? 2 : 1)) {
+        usage(stderr);
+        return 2;
+    }
+
+    char *checkout = project_checkout(project);
+    if (checkout == NULL) {
+        fprintf(stderr, "mrsk: migration must run inside a checkout of %s\n",
+                project->project_root);
+        return 1;
+    }
+    char *rails = rails_path(project, checkout);
+    char *latest = NULL;
+    char *file = NULL;
+    char *copy = NULL;
+    int status = 1;
+    if (rails == NULL || chdir(rails) != 0) {
+        fprintf(stderr, "mrsk: cannot enter Rails root %s\n", rails != NULL ? rails : "");
+        goto done;
+    }
+    if (up && option == NULL) {
+        char *const migrate[] = {"bin/rails", "db:migrate", NULL};
+        status = run_process(migrate, false);
+        goto done;
+    }
+    if (option == NULL) {
+        option = latest = latest_applied_version(rails);
+        if (latest == NULL) {
+            goto done;
+        }
+    }
+
+    char version[32];
+    size_t length = 0;
+    for (const char *character = option; *character != '\0' && length < sizeof(version) - 1;
+         character++) {
+        if (*character != '_') {
+            version[length++] = *character;
+        }
+    }
+    version[length] = '\0';
+    if (length == 0 || strspn(version, "0123456789") != length) {
+        fprintf(stderr, "mrsk: invalid migration version '%s'\n", option);
+        status = 2;
+        goto done;
+    }
+
+    file = migration_file(rails, version);
+    if (file == NULL) {
+        file = worktree_migration_file(project, checkout, version);
+        char *migrate = file != NULL ? join_path(rails, "db/migrate") : NULL;
+        copy = migrate != NULL ? join_path(migrate, strrchr(file, '/') + 1) : NULL;
+        free(migrate);
+        if (copy == NULL) {
+            fprintf(stderr, "mrsk: no migration %s in any worktree of %s\n", version,
+                    project->project_root);
+            goto done;
+        }
+        fprintf(stderr, "mrsk: using %s\n", file);
+        char *const cp[] = {"cp", file, copy, NULL};
+        if (run_process(cp, false) != 0) {
+            free(copy);
+            copy = NULL;
+            goto done;
+        }
+    }
+
+    char argument[48];
+    snprintf(argument, sizeof(argument), "VERSION=%s", version);
+    char *const rails_command[] = {
+        "bin/rails", up ? "db:migrate:up" : "db:migrate:down", argument, NULL
+    };
+    status = run_process(rails_command, false);
+
+done:
+    if (copy != NULL && unlink(copy) != 0) {
+        fprintf(stderr, "mrsk: cannot remove %s: %s\n", copy, strerror(errno));
+    }
+    free(copy);
+    free(file);
+    free(latest);
+    free(rails);
+    free(checkout);
+    return status;
+}
+
 static int command_updater(Project *project, int argc, char **argv)
 {
     if (argc != 1) {
@@ -3518,6 +3692,7 @@ int main(int argc, char **argv)
         {"list", command_list},
         {"bump-migration-version", command_bump_migration_version},
         {"dbst", command_dbst},
+        {"migration", command_migration},
         {"prune", command_prune},
     };
     const size_t command_count = sizeof(commands) / sizeof(commands[0]);

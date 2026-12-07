@@ -189,6 +189,7 @@ for repository in \
     list \
     bump-migration-version \
     dbst \
+    migration \
     prune
 do
     reserved_index=$((reserved_index + 1))
