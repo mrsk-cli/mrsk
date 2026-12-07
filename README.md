@@ -308,6 +308,7 @@ for a single project.
 | `mrsk rails-schema-confl` | Resolve a standard Rails schema version conflict |
 | `mrsk bump-migration-version` | Re-timestamp migrations added by the branch |
 | `mrsk dbst [--full]` | Show migration status; the default is the last 20 migrations |
+| `mrsk migration <up\|down> [--version=<version>]` | Run one migration up or down, even when its file is only in another worktree |
 | `mrsk redmine [--show]` | Open the current branch's issue in the browser, or print its title and description |
 | `mrsk [project] open <branch>` | Open the worktree in macOS Terminal |
 | `mrsk [project] updater <action>` | Manage the [macOS updater](#macos-updater) |
@@ -466,6 +467,17 @@ Versions applied in the database without a file show as
 version with underscores (`2026_09_29_125131`), IDs are shown the same way.
 When the current branch has an upstream (`git branch --set-upstream-to=ups/rebuild`),
 IDs of migrations whose files are not on that upstream yet are shown in yellow.
+
+`migration up|down --version=<version>` runs `bin/rails db:migrate:up` or
+`db:migrate:down` with that `VERSION` in the Rails root of the checkout you are
+in. The version may be written with underscores, as `dbst` shows it. When the
+migration file is not in this checkout (a `NO FILE` row in `dbst`, applied from
+another worktree that shares the database), mrsk looks for it in the other
+worktrees of the repository, copies it into `db/migrate` for the run, and
+removes the copy afterwards. Without `--version`, `up` runs `bin/rails
+db:migrate`, and `down` rolls back the newest version in `schema_migrations`,
+found with the same database lookup as `dbst`. Rails dumps `db/schema.rb` in
+this checkout as usual.
 
 ### Redmine
 
