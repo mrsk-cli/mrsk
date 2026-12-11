@@ -1895,6 +1895,43 @@ static int drop_database(const char *url, const char *name)
     return status;
 }
 
+// TEMPLATE refuses a source with open sessions; pg_dump reads a snapshot and does not care.
+static int dump_database(const char *url, const char *worktree_url, const char *name)
+{
+    size_t length = strlen("CREATE DATABASE \"\"") + strlen(name) + 1;
+    char *sql = malloc(length);
+    if (sql == NULL) {
+        fprintf(stderr, "mrsk: out of memory\n");
+        return 1;
+    }
+    snprintf(sql, length, "CREATE DATABASE \"%s\"", name);
+    int status = run_database_sql(url, sql);
+    free(sql);
+    if (status != 0) {
+        return status;
+    }
+
+    char path[] = "/tmp/mrsk-dump-XXXXXX";
+    int fd = mkstemp(path);
+    if (fd < 0) {
+        fprintf(stderr, "mrsk: cannot create %s: %s\n", path, strerror(errno));
+    } else {
+        close(fd);
+        char *const dump[] = {"pg_dump", "-Fc", "-f", path, (char *)url, NULL};
+        char *const restore[] = {"pg_restore", "--no-owner", "-d", (char *)worktree_url, path, NULL};
+        status = run_process(dump, false);
+        if (status == 0) {
+            status = run_process(restore, false);
+        }
+        unlink(path);
+    }
+    if (fd < 0 || status != 0) {
+        drop_database(url, name);
+        return 1;
+    }
+    return 0;
+}
+
 static int copy_database(const Project *project, const char *worktree, const DatabaseEnv *env)
 {
     char *main_rails = rails_path(project, project->project_root);
@@ -1929,8 +1966,13 @@ static int copy_database(const Project *project, const char *worktree, const Dat
             snprintf(sql, sql_length, "CREATE DATABASE \"%s\" TEMPLATE \"%.*s\"",
                      name, (int)source_length, source);
             status = run_database_sql(url, sql);
+            worktree_url = url_with_database(url, name);
+            if (status != 0 && worktree_url != NULL) {
+                fprintf(stderr, "mrsk: copying %.*s with pg_dump instead\n",
+                        (int)source_length, source);
+                status = dump_database(url, worktree_url, name);
+            }
             if (status == 0) {
-                worktree_url = url_with_database(url, name);
                 char *rails = rails_path(project, worktree);
                 status = worktree_url != NULL && rails != NULL ?
                          rewrite_env_database(rails, env->env_file, worktree_url) : 1;

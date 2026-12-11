@@ -412,8 +412,10 @@ checkout's `.env`, then the `development` section of the main checkout's
 `.env`, `config/database.yml`, `db/migrate` and `tmp/` are read in the Rails
 root (see `rails_root`). It runs
 `CREATE DATABASE "<db>_<worktree-name>" TEMPLATE "<db>"` through `psql`, and
-rewrites `DATABASE_URL` in the worktree's `.env` to point at the copy. The template copy fails while the source database has active
-connections, so stop Rails servers on the main checkout first. `remove` and
+rewrites `DATABASE_URL` in the worktree's `.env` to point at the copy. If the source database has active connections (a
+Rails server, a console, an IDE), the template copy fails and `mrsk` copies it
+with `pg_dump -Fc` and `pg_restore --no-owner` instead, which is slower but
+leaves those connections alone. `remove` and
 `delete_all` drop a worktree's own databases after the worktree is removed, and
 `list` marks such worktrees with `[database: <name>]`.
 

@@ -17,11 +17,21 @@ mkdir -p "$HOME/.mrsk" "$tmp/bin" "$project/main"
 cat > "$tmp/bin/psql" <<'EOF'
 #!/bin/sh
 printf '%s\n' "$@" >> "$PSQL_LOG"
-case "$*" in *_broken*) echo 'ERROR:  source database is being accessed by other users' >&2; exit 1 ;; esac
+case "$*" in *_broken*|*busy*TEMPLATE*) echo 'ERROR:  source database is being accessed by other users' >&2; exit 1 ;; esac
 case "$*" in *"SELECT version FROM schema_migrations"*) cat "$PSQL_VERSIONS" ;; esac
 case "$*" in *"FROM pg_database"*) cat "$PSQL_DATABASES" ;; esac
 EOF
 chmod +x "$tmp/bin/psql"
+cat > "$tmp/bin/pg_dump" <<'EOF'
+#!/bin/sh
+printf 'pg_dump %s\n' "$*" >> "$PSQL_LOG"
+EOF
+cat > "$tmp/bin/pg_restore" <<'EOF'
+#!/bin/sh
+printf 'pg_restore %s\n' "$*" >> "$PSQL_LOG"
+case "$*" in *restorefail*) exit 1 ;; esac
+EOF
+chmod +x "$tmp/bin/pg_dump" "$tmp/bin/pg_restore"
 ln -s "$MRSK_BIN" "$tmp/bin/mrsk"
 PATH="$tmp/bin:$PATH"
 export PATH
@@ -117,6 +127,21 @@ if git -C "$project/main" show-ref --verify --quiet refs/heads/feature/broken; t
     echo "expected new branch to be rolled back" >&2
     exit 1
 fi
+
+"$MRSK_BIN" new -d feature/busy 2>"$tmp/busy.out"
+grep -q 'copying app_development with pg_dump instead' "$tmp/busy.out"
+grep -q '^CREATE DATABASE "app_development_feature_busy"$' "$PSQL_LOG"
+grep -q '^pg_dump -Fc -f .* postgresql://postgres:postgres@localhost:5400/app_development$' "$PSQL_LOG"
+grep -q '^pg_restore --no-owner -d postgresql://postgres:postgres@localhost:5400/app_development_feature_busy ' "$PSQL_LOG"
+grep -q 'app_development_feature_busy$' "$project/feature-busy/.env"
+"$MRSK_BIN" remove feature/busy
+
+if "$MRSK_BIN" new -d busy/restorefail 2>/dev/null; then
+    echo "expected failed pg_restore to fail" >&2
+    exit 1
+fi
+grep -q 'DROP DATABASE IF EXISTS "app_development_busy_restorefail"' "$PSQL_LOG"
+test ! -e "$project/busy-restorefail"
 
 chmod 0444 "$project/main/.env"
 if "$MRSK_BIN" new -d feature/readonly 2>"$tmp/readonly.out"; then
