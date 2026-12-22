@@ -1571,6 +1571,23 @@ static char *rails_path(const Project *project, const char *checkout)
     return result != NULL ? result : strdup(checkout);
 }
 
+/* The Rails app around the current directory, as bin/rails finds it; else the project's. */
+static char *current_rails_path(const Project *project, const char *checkout)
+{
+    char *dir = project->rails_root == NULL ? getcwd(NULL, 0) : NULL;
+    while (dir != NULL && strlen(dir) > strlen(checkout)) {
+        char *marker = join_path(dir, "config/database.yml");
+        bool found = marker != NULL && access(marker, F_OK) == 0;
+        free(marker);
+        if (found) {
+            return dir;
+        }
+        *strrchr(dir, '/') = '\0';
+    }
+    free(dir);
+    return rails_path(project, checkout);
+}
+
 /* Returns the value of a DATABASE_URL line; dotenv allows an "export " prefix
  * and spaces around the name and "=". */
 static char *env_database_value(char *line)
@@ -1611,7 +1628,7 @@ static char *read_env_database_url(const char *dir, const char *env_file)
     return url;
 }
 
-enum { YML_URL, YML_DATABASE, YML_HOST, YML_PORT, YML_USERNAME, YML_PASSWORD, YML_KEY_COUNT };
+enum { YML_URL, YML_ADAPTER, YML_DATABASE, YML_HOST, YML_PORT, YML_USERNAME, YML_PASSWORD, YML_KEY_COUNT };
 
 static bool yml_header(const char *text, const char *name, const char *anchor)
 {
@@ -1632,7 +1649,7 @@ static void read_yml_section(FILE *file, const char *name, const char *anchor,
                              char *values[YML_KEY_COUNT], char **merge)
 {
     static const char *const keys[YML_KEY_COUNT] = {
-        "url:", "database:", "host:", "port:", "username:", "password:"
+        "url:", "adapter:", "database:", "host:", "port:", "username:", "password:"
     };
     char line[4096];
     bool inside = false;
@@ -1702,6 +1719,15 @@ static char *read_database_yml_url(const char *dir, const char *section)
     if (values[YML_URL] != NULL) {
         url = values[YML_URL];
         values[YML_URL] = NULL;
+    } else if (values[YML_DATABASE] != NULL && values[YML_ADAPTER] != NULL &&
+               strcmp(values[YML_ADAPTER], "sqlite3") == 0) {
+        size_t size = 0;
+        FILE *output = open_memstream(&url, &size);
+        if (output != NULL) {
+            fputs("sqlite3:", output);
+            put_escaped(output, values[YML_DATABASE]);
+            fclose(output);
+        }
     } else if (values[YML_DATABASE] != NULL) {
         const char *host = values[YML_HOST];
         bool socket = host != NULL && host[0] == '/';
@@ -1747,8 +1773,117 @@ static char *project_database_url(const char *dir, const DatabaseEnv *env)
     return url != NULL ? url : read_database_yml_url(dir, env->name);
 }
 
+static bool sqlite_url(const char *url)
+{
+    return strncmp(url, "sqlite3:", 8) == 0 || strncmp(url, "sqlite:", 7) == 0;
+}
+
+/* Returns the file of a SQLite URL, or NULL for another adapter. As in Rails, sqlite3:db/x is
+ * relative to the Rails root, and sqlite3:/x and sqlite3:///x are absolute. A NULL rails keeps
+ * the path as written. */
+static char *sqlite_path(const char *url, const char *rails)
+{
+    if (!sqlite_url(url)) {
+        return NULL;
+    }
+    const char *path = strchr(url, ':') + 1;
+    if (strncmp(path, "//", 2) == 0) {
+        path += 2 + strcspn(path + 2, "/");
+    }
+    char *file = strndup(path, strcspn(path, "?"));
+    if (file == NULL) {
+        return NULL;
+    }
+    char *end = file;
+    for (const char *from = file; *from != '\0'; from++) {
+        unsigned int byte;
+        if (from[0] == '%' && isxdigit((unsigned char)from[1]) &&
+            isxdigit((unsigned char)from[2]) && sscanf(from + 1, "%2x", &byte) == 1) {
+            *end++ = (char)byte;
+            from += 2;
+        } else {
+            *end++ = *from;
+        }
+    }
+    *end = '\0';
+    if (rails == NULL || file[0] == '/') {
+        return file;
+    }
+    char *result = join_path(rails, file);
+    free(file);
+    return result;
+}
+
+static char *checkout_sqlite_path(const Project *project, const char *checkout,
+                                  const DatabaseEnv *env)
+{
+    char *rails = rails_path(project, checkout);
+    char *url = rails != NULL ? project_database_url(rails, env) : NULL;
+    char *file = url != NULL ? sqlite_path(url, rails) : NULL;
+    free(url);
+    free(rails);
+    return file;
+}
+
+/* Returns the SQLite file only this worktree uses, whether or not it exists yet; NULL when
+ * there is none, such as an absolute path every checkout shares. */
+static char *worktree_sqlite_path(const Project *project, const char *worktree,
+                                  const DatabaseEnv *env)
+{
+    char *source = checkout_sqlite_path(project, project->project_root, env);
+    char *file = source != NULL ? checkout_sqlite_path(project, worktree, env) : NULL;
+    size_t length = strlen(worktree);
+    struct stat main_stat;
+    struct stat file_stat;
+    if (file != NULL &&
+        (strncmp(file, worktree, length) != 0 || file[length] != '/' ||
+         (stat(source, &main_stat) == 0 && stat(file, &file_stat) == 0 &&
+          main_stat.st_dev == file_stat.st_dev && main_stat.st_ino == file_stat.st_ino))) {
+        free(file);
+        file = NULL;
+    }
+    free(source);
+    return file;
+}
+
+enum { SQL_COMMAND_SIZE = 12 };
+
+/* Fills the psql or sqlite3 command line; with a NULL sql the caller appends the statement. */
+static void sql_command(const char *command[SQL_COMMAND_SIZE], const char *url,
+                        const char *sqlite_file, const char *sql)
+{
+    const char *const psql[SQL_COMMAND_SIZE] = {
+        "psql", url, "-X", "-q", "-A", "-t", "-v", "ON_ERROR_STOP=1", "-c", sql
+    };
+    const char *const sqlite[SQL_COMMAND_SIZE] = {
+        "sqlite3", "-init", "/dev/null", "-batch", "-noheader", "-list", "-bail",
+        "-cmd", ".timeout 5000", sqlite_file, sql
+    };
+    memcpy(command, sqlite_file != NULL ? sqlite : psql, sizeof(psql));
+}
+
+static int query_database(const char *url, const char *rails, const char *sql, FILE *output)
+{
+    char *file = sqlite_path(url, rails);
+    int status = 1;
+    // sqlite3 would create a missing file.
+    if (file != NULL && access(file, F_OK) != 0) {
+        fprintf(stderr, "mrsk: SQLite database %s does not exist; create it with bin/rails db:prepare\n",
+                file);
+    } else if (file != NULL || !sqlite_url(url)) {
+        const char *command[SQL_COMMAND_SIZE];
+        sql_command(command, url, file, sql);
+        status = run_process_with_output((char *const *)command, false, output);
+    }
+    free(file);
+    return status;
+}
+
 static int url_database(const char *url, const char **name, size_t *length)
 {
+    if (sqlite_url(url)) {
+        return 1;
+    }
     const char *scheme = strstr(url, "://");
     const char *slash = scheme != NULL ? strchr(scheme + 3, '/') : NULL;
     if (slash == NULL) {
@@ -1880,6 +2015,9 @@ static int rewrite_env_database(const char *dir, const char *env_file, const cha
 
 static int drop_database(const char *url, const char *name)
 {
+    if (sqlite_url(url)) {
+        return 0; // The file is deleted with its worktree.
+    }
     size_t length = strlen("DROP DATABASE IF EXISTS \"\"") + strlen(name) + 1;
     char *sql = malloc(length);
     if (sql == NULL) {
@@ -1932,6 +2070,46 @@ static int dump_database(const char *url, const char *worktree_url, const char *
     return 0;
 }
 
+// SQLite's online backup is consistent even while Rails writes to the source.
+static int copy_sqlite_database(const Project *project, const char *worktree,
+                                const DatabaseEnv *env, const char *source)
+{
+    if (access(source, F_OK) != 0) {
+        fprintf(stderr, "mrsk: SQLite database %s does not exist\n", source);
+        return 1;
+    }
+    char *file = worktree_sqlite_path(project, worktree, env);
+    if (file == NULL) {
+        fprintf(stderr, "mrsk: cannot copy %s: the worktree has no SQLite path of its own; "
+                "make the path relative to the Rails root\n", source);
+        return 1;
+    }
+
+    int status = 1;
+    size_t length = strlen(".backup \"\"") + strlen(file) + 1;
+    char *backup = malloc(length);
+    char *folder = strndup(file, (size_t)(strrchr(file, '/') - file));
+    if (backup == NULL || folder == NULL) {
+        fprintf(stderr, "mrsk: out of memory\n");
+    } else {
+        snprintf(backup, length, ".backup \"%s\"", file);
+        char *const mkdir_command[] = {"mkdir", "-p", folder, NULL};
+        const char *command[SQL_COMMAND_SIZE];
+        sql_command(command, NULL, source, backup);
+        status = run_process(mkdir_command, false);
+        if (status == 0) {
+            status = run_process((char *const *)command, false);
+        }
+        if (status == 0) {
+            printf("Created database %s\n", file);
+        }
+    }
+    free(folder);
+    free(backup);
+    free(file);
+    return status;
+}
+
 static int copy_database(const Project *project, const char *worktree, const DatabaseEnv *env)
 {
     char *main_rails = rails_path(project, project->project_root);
@@ -1941,6 +2119,14 @@ static int copy_database(const Project *project, const char *worktree, const Dat
                 env->name, main_rails != NULL ? main_rails : project->project_root, env->env_file);
         free(main_rails);
         return 1;
+    }
+    if (sqlite_url(url)) {
+        char *file = sqlite_path(url, main_rails);
+        int copied = file != NULL ? copy_sqlite_database(project, worktree, env, file) : 1;
+        free(file);
+        free(main_rails);
+        free(url);
+        return copied;
     }
     free(main_rails);
 
@@ -1998,6 +2184,14 @@ static int copy_database(const Project *project, const char *worktree, const Dat
 static char *worktree_own_database(const Project *project, const char *path,
                                    const DatabaseEnv *env)
 {
+    char *file = worktree_sqlite_path(project, path, env);
+    if (file != NULL && access(file, F_OK) == 0) {
+        char *name = strdup(file + strlen(path) + 1);
+        free(file);
+        return name;
+    }
+    free(file);
+
     char *rails = rails_path(project, path);
     char *worktree_url = rails != NULL ? read_env_database_url(rails, env->env_file) : NULL;
     free(rails);
@@ -2120,6 +2314,13 @@ static void start_background_migration(const Project *project, const char *check
 static void drop_worktree_database(const Project *project, const char *worktree,
                                    const DatabaseEnv *env)
 {
+    char *file = worktree_sqlite_path(project, worktree, env);
+    if (file != NULL) {
+        unlink(file);
+        free(file);
+        return;
+    }
+
     char *rails = rails_path(project, worktree);
     char *url = rails != NULL ? read_env_database_url(rails, env->env_file) : NULL;
     char *name = worktree_own_database(project, worktree, env);
@@ -2132,7 +2333,8 @@ static void drop_worktree_database(const Project *project, const char *worktree,
 }
 
 // Copies each configured database the worktree does not have yet; a failure drops the copies made here.
-static int create_worktree_databases(const Project *project, const char *worktree)
+// In a fresh worktree a SQLite file can only be a plain copy from copy_folders, so it is replaced.
+static int create_worktree_databases(const Project *project, const char *worktree, bool fresh)
 {
     unsigned created = 0;
     int status = 0;
@@ -2140,7 +2342,8 @@ static int create_worktree_databases(const Project *project, const char *worktre
         if (!clones_database(project, &database_envs[i])) {
             continue;
         }
-        char *existing = worktree_own_database(project, worktree, &database_envs[i]);
+        char *existing = fresh ? NULL :
+                         worktree_own_database(project, worktree, &database_envs[i]);
         if (existing == NULL) {
             status = copy_database(project, worktree, &database_envs[i]);
             created |= status == 0 ? 1u << i : 0;
@@ -2430,7 +2633,7 @@ static int create_worktree(Project *project, const char *branch, bool database)
         char *url = rails != NULL ? project_database_url(rails, env) : NULL;
         const char *name;
         size_t length;
-        if (url == NULL || url_database(url, &name, &length) != 0) {
+        if (url == NULL || (!sqlite_url(url) && url_database(url, &name, &length) != 0)) {
             fprintf(stderr,
                     "mrsk: --database needs a %s database name in DATABASE_URL, %s/%s, or config/database.yml\n",
                     env->name, rails != NULL ? rails : project->project_root, env->env_file);
@@ -2469,7 +2672,7 @@ static int create_worktree(Project *project, const char *branch, bool database)
         status = copy_project_paths(project, path);
     }
     if (status == 0 && database) {
-        status = create_worktree_databases(project, path);
+        status = create_worktree_databases(project, path, true);
     }
     if (status == 0) {
         printf("Created %s\n", path);
@@ -2542,7 +2745,7 @@ static int command_switch(Project *project, int argc, char **argv)
     if (access(path, F_OK) != 0) {
         status = create_worktree(project, branch, database);
     } else if (database) {
-        status = create_worktree_databases(project, path);
+        status = create_worktree_databases(project, path, false);
     }
     if (status == 0) {
         printf("%s\n", path);
@@ -2914,6 +3117,10 @@ static int prune_databases(Project *project, const DatabaseEnv *env, bool force,
     int status = 1;
     const char *database;
     size_t length;
+    if (url != NULL && sqlite_url(url)) {
+        status = 0; // SQLite files are deleted with their worktree.
+        goto done;
+    }
     if (url == NULL || url_database(url, &database, &length) != 0) {
         fprintf(stderr, "mrsk: no %s database found in DATABASE_URL, %s or config/database.yml\n",
                 env->name, env->env_file);
@@ -3171,7 +3378,7 @@ static int command_bump_migration_version(Project *project, int argc, char **arg
                 project->project_root);
         return 1;
     }
-    char *rails = rails_path(project, checkout);
+    char *rails = current_rails_path(project, checkout);
     free(checkout);
     if (rails == NULL || chdir(rails) != 0) {
         fprintf(stderr, "mrsk: cannot enter Rails root %s\n", rails != NULL ? rails : "");
@@ -3179,9 +3386,22 @@ static int command_bump_migration_version(Project *project, int argc, char **arg
         return 1;
     }
 
+    // A PostgreSQL database named only in database.yml is shared, so it is left alone.
     char *url = read_env_database_url(rails, ".env");
+    if (url == NULL) {
+        url = read_database_yml_url(rails, development->name);
+        if (url != NULL && !sqlite_url(url)) {
+            free(url);
+            url = NULL;
+        }
+    }
+    char *file = url != NULL ? sqlite_path(url, rails) : NULL;
     free(rails);
-    char *const command[] = {
+    const char *database[SQL_COMMAND_SIZE] = {NULL};
+    if (url != NULL && (file != NULL ? access(file, F_OK) == 0 : !sqlite_url(url))) {
+        sql_command(database, url, file, NULL);
+    }
+    const char *command[SQL_COMMAND_SIZE + 6] = {
         "ruby", "-e",
         "abort 'mrsk: db/migrate not found in the Rails root' unless Dir.exist?('db/migrate')\n"
         "base = IO.popen(['git', 'merge-base', 'HEAD', ARGV[0]], &:read).strip\n"
@@ -3197,15 +3417,17 @@ static int command_bump_migration_version(Project *project, int argc, char **arg
         "renames.reject! { |old, new| old == new }\n"
         "abort 'mrsk: migrations already carry the newest versions' if renames.empty?\n"
         "renames.each { |_, new| abort \"mrsk: #{new} already exists\" if File.exist?(new) }\n"
-        "sql = renames.map { |old, new| \"UPDATE schema_migrations SET version = '#{File.basename(new)[0, 14]}' WHERE version = '#{File.basename(old)[0, 14]}'\" }.join('; ')\n"
-        "url = ARGV[1].to_s\n"
-        "if !url.empty? && !system('psql', url, '-X', '-q', '-v', 'ON_ERROR_STOP=1', '-c', sql)\n"
+        "sql = 'BEGIN; ' + renames.map { |old, new| \"UPDATE schema_migrations SET version = '#{File.basename(new)[0, 14]}' WHERE version = '#{File.basename(old)[0, 14]}'\" }.join('; ') + '; COMMIT'\n"
+        "database = ARGV.drop(1)\n"
+        "if !database.empty? && !system(*database, sql)\n"
         "  warn \"\\e[33mmrsk: warning: schema_migrations not updated\\e[0m\"\n"
         "end\n"
         "renames.each { |old, new| system('git', 'mv', '--', old, new, err: File::NULL) || File.rename(old, new); puts \"#{File.basename(old)} -> #{File.basename(new)}\" }\n",
-        "--", project->main_branch, url != NULL ? url : "", NULL
+        "--", project->main_branch
     };
-    int status = run_process(command, false);
+    memcpy(command + 5, database, sizeof(database));
+    int status = run_process((char *const *)command, false);
+    free(file);
     free(url);
     return status;
 }
@@ -3231,6 +3453,19 @@ static bool schema_uses_underscores(const char *rails)
     return result;
 }
 
+static void print_database_name(const char *url)
+{
+    char *file = sqlite_path(url, NULL);
+    const char *name;
+    size_t length;
+    if (file != NULL) {
+        printf("Database: %s (SQLite)\n\n", file);
+    } else if (url_database(url, &name, &length) == 0) {
+        printf("Database: %.*s (PostgreSQL)\n\n", (int)length, name);
+    }
+    free(file);
+}
+
 static int command_dbst(Project *project, int argc, char **argv)
 {
     bool full = argc == 1 && strcmp(argv[0], "--full") == 0;
@@ -3244,7 +3479,7 @@ static int command_dbst(Project *project, int argc, char **argv)
         fprintf(stderr, "mrsk: dbst must run inside a checkout of %s\n", project->project_root);
         return 1;
     }
-    char *rails = rails_path(project, checkout);
+    char *rails = current_rails_path(project, checkout);
     free(checkout);
     char *url = rails != NULL ? project_database_url(rails, development) : NULL;
     char *migrate = rails != NULL ? join_path(rails, "db/migrate") : NULL;
@@ -3261,11 +3496,9 @@ static int command_dbst(Project *project, int argc, char **argv)
         goto done;
     }
 
-    char *const psql[] = {
-        "psql", url, "-X", "-q", "-A", "-t", "-v", "ON_ERROR_STOP=1",
-        "-c", "SELECT version FROM schema_migrations", NULL
-    };
-    status = run_process_with_output(psql, false, output);
+    // Before the query, so a failed one still says which database it was.
+    print_database_name(url);
+    status = query_database(url, rails, "SELECT version FROM schema_migrations", output);
     if (status != 0) {
         goto done;
     }
@@ -3454,8 +3687,9 @@ static char *migration_file(const char *rails, const char *version)
     return result;
 }
 
-/* Looks for the migration in every worktree of the checkout's repository. */
-static char *worktree_migration_file(const Project *project, char *checkout, const char *version)
+/* Looks for the migration in every worktree of the checkout's repository; app is the Rails
+ * root's path inside a checkout, "" or "/folder". */
+static char *worktree_migration_file(char *checkout, const char *app, const char *version)
 {
     FILE *output = tmpfile();
     char *const git[] = {"git", "-C", checkout, "worktree", "list", "--porcelain", NULL};
@@ -3467,9 +3701,9 @@ static char *worktree_migration_file(const Project *project, char *checkout, con
         while (result == NULL && getline(&line, &capacity, output) != -1) {
             line[strcspn(line, "\n")] = '\0';
             if (strncmp(line, "worktree ", 9) == 0) {
-                char *rails = rails_path(project, line + 9);
-                result = rails != NULL ? migration_file(rails, version) : NULL;
-                free(rails);
+                char rails[PATH_MAX];
+                snprintf(rails, sizeof(rails), "%s%s", line + 9, app);
+                result = migration_file(rails, version);
             }
         }
     }
@@ -3490,12 +3724,9 @@ static char *latest_applied_version(const char *rails)
         fprintf(stderr,
                 "mrsk: no development database found in DATABASE_URL, .env or config/database.yml\n");
     } else if (output != NULL) {
-        char *const psql[] = {
-            "psql", url, "-X", "-q", "-A", "-t", "-v", "ON_ERROR_STOP=1", "-c",
-            "SELECT version FROM schema_migrations ORDER BY length(version) DESC, version DESC LIMIT 1",
-            NULL
-        };
-        if (run_process_with_output(psql, false, output) == 0) {
+        const char *sql = "SELECT version FROM schema_migrations "
+                          "ORDER BY length(version) DESC, version DESC LIMIT 1";
+        if (query_database(url, rails, sql, output) == 0) {
             rewind(output);
             if (fgets(line, sizeof(line), output) != NULL && trim(line)[0] != '\0') {
                 result = strdup(trim(line));
@@ -3529,7 +3760,7 @@ static int command_migration(Project *project, int argc, char **argv)
                 project->project_root);
         return 1;
     }
-    char *rails = rails_path(project, checkout);
+    char *rails = current_rails_path(project, checkout);
     char *latest = NULL;
     char *file = NULL;
     char *copy = NULL;
@@ -3568,7 +3799,7 @@ static int command_migration(Project *project, int argc, char **argv)
 
     file = migration_file(rails, version);
     if (file == NULL) {
-        file = worktree_migration_file(project, checkout, version);
+        file = worktree_migration_file(checkout, rails + strlen(checkout), version);
         char *migrate = file != NULL ? join_path(rails, "db/migrate") : NULL;
         copy = migrate != NULL ? join_path(migrate, strrchr(file, '/') + 1) : NULL;
         free(migrate);

@@ -36,7 +36,7 @@ Architecture: $architecture
 Maintainer: Anton Ivanov <anton.i@hey.com>
 Depends: $dependencies, git (>= 2.41), ruby, zsh, ca-certificates
 Recommends: vim
-Suggests: postgresql-client, xdg-utils
+Suggests: postgresql-client, sqlite3, xdg-utils
 Installed-Size: $(du -sk "$package/usr" | cut -f1)
 Homepage: https://github.com/mrsk-cli/mrsk
 Description: Manage Git worktrees beside a configured main checkout

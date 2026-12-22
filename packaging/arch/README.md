@@ -22,7 +22,7 @@ helper, remain private there. Licenses and the bundled icon attribution go
 under `/usr/share/licenses/mrsk`,
 and the release README under `/usr/share/doc/mrsk`. No shell files are edited;
 the existing `mrsk shell-init` hook supplies optional zsh navigation.
-Ruby, Vim, PostgreSQL's `psql`, and `xdg-open` are optional dependencies for
+Ruby, Vim, PostgreSQL's `psql`, `sqlite3`, and `xdg-open` are optional dependencies for
 their respective commands. `open` and `updater` require macOS.
 
 The [Arch workflow](../../.github/workflows/arch.yml) runs ordinary-user

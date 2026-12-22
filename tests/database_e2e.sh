@@ -232,8 +232,9 @@ git -C "$project/main" commit -qm ports --author='Test Contributor <test.author@
 touch "$project/main/db/migrate/20270101000000_uncommitted.rb"
 printf '20250101000000\n20260801000000\n20260901000001\n' > "$PSQL_VERSIONS"
 (cd "$project/main/db" && "$MRSK_BIN" dbst) > "$tmp/dbst.out"
-test "$(wc -l < "$tmp/dbst.out" | tr -d ' ')" = 22
-sed -n 1p "$tmp/dbst.out" | grep -q '^ Status   Migration ID    Migration Name *  Committer$'
+test "$(wc -l < "$tmp/dbst.out" | tr -d ' ')" = 24
+test "$(sed -n 1p "$tmp/dbst.out")" = 'Database: app_development (PostgreSQL)'
+sed -n 3p "$tmp/dbst.out" | grep -q '^ Status   Migration ID    Migration Name *  Committer$'
 grep -q '^---*$' "$tmp/dbst.out"
 grep -Eq '^  down    20260901000021  Fill missing port codes +test\.author$' "$tmp/dbst.out"
 grep -Eq '^  down    20261231235959  Teammate +test$' "$tmp/dbst.out"
@@ -243,7 +244,7 @@ if grep -q '20260901000002' "$tmp/dbst.out"; then
     exit 1
 fi
 (cd "$project/main" && "$MRSK_BIN" dbst --full) > "$tmp/dbst-full.out"
-test "$(wc -l < "$tmp/dbst-full.out" | tr -d ' ')" = 27
+test "$(wc -l < "$tmp/dbst-full.out" | tr -d ' ')" = 29
 grep -Eq '^   up     20250101000000  \*+ NO FILE \*+ *$' "$tmp/dbst-full.out"
 grep -Eq '^   up     20260801000000  Base +test$' "$tmp/dbst-full.out"
 grep -Eq '^   up     20260901000001  Fill missing port codes +test\.author$' "$tmp/dbst-full.out"
@@ -527,5 +528,121 @@ if "$MRSK_BIN" list 2>"$tmp/rails-root.out"; then
     exit 1
 fi
 grep -q "invalid rails_root '../elsewhere'" "$tmp/rails-root.out"
+
+# SQLite: a real sqlite3, a Rails 8 style database.yml, and an app two folders deep.
+unset DATABASE_URL
+lite="$tmp/lite"
+app="$lite/main/apps/shop"
+mkdir -p "$app/config" "$app/db/migrate" "$app/storage" "$app/bin" "$lite/main/config" "$lite/main/storage"
+git -C "$lite/main" init -q -b main
+git -C "$lite/main" config user.name Test
+git -C "$lite/main" config user.email test@example.com
+printf '.env\n.env.test\ntmp/\n*.sqlite3*\n' > "$lite/main/.gitignore"
+cat > "$lite/main/config/database.yml" <<'EOF'
+default: &default
+  adapter: sqlite3
+  max_connections: <%= ENV.fetch("RAILS_MAX_THREADS") { 5 } %>
+  timeout: 5000
+
+development:
+  primary:
+    <<: *default
+    database: storage/development.sqlite3
+  cache:
+    <<: *default
+    database: storage/development_cache.sqlite3
+
+test:
+  <<: *default
+  database: storage/test.sqlite3
+EOF
+sed 's/development.sqlite3/shop dev.sqlite3/' "$lite/main/config/database.yml" > "$app/config/database.yml"
+mkdir -p "$lite/main/db/migrate"
+touch "$lite/main/db/migrate/20260801000000_base.rb" "$app/db/migrate/20260801000001_shop.rb"
+git -C "$lite/main" add .
+git -C "$lite/main" commit -qm initial
+cat > "$HOME/.mrsk/config.yml" <<EOF
+project_root: "$lite/main"
+main_branch: main
+databases:
+  - development
+  - test
+EOF
+printf '.headers on\n.mode box\n' > "$HOME/.sqliterc"
+applied() {
+    sqlite3 -init /dev/null "$1" "CREATE TABLE IF NOT EXISTS schema_migrations (version varchar PRIMARY KEY);
+        INSERT INTO schema_migrations VALUES ('$2');" 2>/dev/null
+}
+
+if (cd "$lite/main" && "$MRSK_BIN" dbst) > "$tmp/lite.out" 2> "$tmp/lite.err"; then
+    echo "expected dbst to fail without the SQLite file" >&2
+    exit 1
+fi
+grep -qx 'Database: storage/development.sqlite3 (SQLite)' "$tmp/lite.out"
+grep -q 'main/storage/development.sqlite3 does not exist' "$tmp/lite.err"
+test ! -e "$lite/main/storage/development.sqlite3"
+
+applied "$lite/main/storage/development.sqlite3" 20260801000000
+applied "$lite/main/storage/test.sqlite3" 20260801000000
+applied "$app/storage/shop dev.sqlite3" 20260801000001
+for dir in "$lite/main" "$lite/main/db/migrate"; do
+    (cd "$dir" && "$MRSK_BIN" dbst) > "$tmp/lite.out"
+    test "$(sed -n 1p "$tmp/lite.out")" = 'Database: storage/development.sqlite3 (SQLite)'
+    grep -Eq '^   up     20260801000000  Base +test$' "$tmp/lite.out"
+done
+for dir in "$app" "$app/db"; do
+    (cd "$dir" && "$MRSK_BIN" dbst) > "$tmp/lite.out"
+    test "$(sed -n 1p "$tmp/lite.out")" = 'Database: storage/shop dev.sqlite3 (SQLite)'
+    grep -Eq '^   up     20260801000001  Shop +test$' "$tmp/lite.out"
+done
+
+# Rails reads sqlite3:x relative to the app, sqlite3:/x and sqlite3:///x as absolute.
+applied "$lite/ab s.sqlite3" 20260801000000
+for url in "sqlite3:$lite/ab%20s.sqlite3" "sqlite3://$lite/ab%20s.sqlite3?timeout=1" \
+    'sqlite:storage/development.sqlite3'; do
+    (cd "$lite/main" && DATABASE_URL="$url" "$MRSK_BIN" dbst) > "$tmp/lite.out"
+    grep -Eq '^   up     20260801000000  Base +test$' "$tmp/lite.out"
+done
+(cd "$lite/main" && DATABASE_URL=postgresql://dev@localhost/env_development "$MRSK_BIN" dbst) |
+    grep -qx 'Database: env_development (PostgreSQL)'
+if DATABASE_URL="sqlite3:$lite/ab%20s.sqlite3" "$MRSK_BIN" new -d lite/shared 2> "$tmp/lite.err"; then
+    echo "expected a shared SQLite path to fail" >&2
+    exit 1
+fi
+grep -q 'make the path relative to the Rails root' "$tmp/lite.err"
+test ! -e "$lite/lite-shared"
+test -s "$lite/ab s.sqlite3"
+
+: > "$PSQL_LOG"
+"$MRSK_BIN" new -d lite/copy
+for name in development test; do
+    test "$(sqlite3 -init /dev/null "$lite/lite-copy/storage/$name.sqlite3" \
+        'SELECT version FROM schema_migrations' 2>/dev/null)" = 20260801000000
+done
+test ! -e "$lite/lite-copy/.env"
+"$MRSK_BIN" list > "$tmp/lite.out"
+grep 'lite-copy' "$tmp/lite.out" | grep -q '\[database: storage/development.sqlite3\] \[database: storage/test.sqlite3\]'
+if grep '/main ' "$tmp/lite.out" | grep -q 'database:'; then
+    echo "unexpected database marker for the main checkout" >&2
+    exit 1
+fi
+touch "$lite/lite-copy/db/migrate/20260803000000_mine.rb"
+applied "$lite/lite-copy/storage/development.sqlite3" 20260803000000
+(cd "$lite/lite-copy" && "$MRSK_BIN" bump-migration-version)
+version=$(ls "$lite/lite-copy/db/migrate" | sed -n 's/_mine\.rb$//p')
+(cd "$lite/lite-copy" && "$MRSK_BIN" dbst) | grep -Eq "^   up     $version  Mine"
+test "$(cd "$lite/main" && "$MRSK_BIN" dbst | wc -l | tr -d ' ')" = 5
+"$MRSK_BIN" prune --force
+"$MRSK_BIN" remove --force lite/copy
+test ! -e "$lite/lite-copy"
+test -s "$lite/main/storage/development.sqlite3"
+
+"$MRSK_BIN" 300
+"$MRSK_BIN" 300 -d
+applied "$lite/300/storage/development.sqlite3" 20260805000000
+"$MRSK_BIN" 300 -d
+(cd "$lite/300" && "$MRSK_BIN" dbst) | grep -q 20260805000000
+"$MRSK_BIN" remove 300
+test ! -s "$PSQL_LOG"
 
 echo "database e2e passed"
