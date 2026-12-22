@@ -1645,6 +1645,7 @@ static bool yml_header(const char *text, const char *name, const char *anchor)
            (mark[1 + length] == '\0' || isspace((unsigned char)mark[1 + length]));
 }
 
+/* With several databases in the section ("primary:", "cache:"), reads the first, Rails' primary. */
 static void read_yml_section(FILE *file, const char *name, const char *anchor,
                              char *values[YML_KEY_COUNT], char **merge)
 {
@@ -1653,8 +1654,12 @@ static void read_yml_section(FILE *file, const char *name, const char *anchor,
     };
     char line[4096];
     bool inside = false;
+    size_t entry_indent = 0; // of the first database's name; 0 when keys follow directly
+    bool first = true;
+    bool found = false;
     rewind(file);
     while (fgets(line, sizeof(line), file) != NULL) {
+        size_t indent = strspn(line, " \t");
         char *text = trim(line);
         if (*text == '\0' || *text == '#') {
             continue;
@@ -1666,7 +1671,23 @@ static void read_yml_section(FILE *file, const char *name, const char *anchor,
         if (!inside || strstr(text, "<%") != NULL) {
             continue;
         }
-        if (merge != NULL && *merge == NULL && strncmp(text, "<<:", 3) == 0) {
+        if (first) {
+            first = false;
+            const char *value = text + strcspn(text, ":");
+            value += *value == ':' ? 1 + strspn(value + 1, " \t") : 0;
+            if (*value == '\0' || *value == '#' || *value == '&') {
+                entry_indent = indent;
+                continue;
+            }
+        } else if (indent <= entry_indent) {
+            if (found) {
+                break;
+            }
+            entry_indent = 0; // Not a database but a nested setting such as "variables:".
+        }
+        bool merges = strncmp(text, "<<:", 3) == 0;
+        found = found || merges;
+        if (merges && *merge == NULL) {
             char *alias = plain_value(text + 3);
             if (alias != NULL && alias[0] == '*') {
                 *merge = strdup(alias + 1);
@@ -1675,8 +1696,11 @@ static void read_yml_section(FILE *file, const char *name, const char *anchor,
         }
         for (int i = 0; i < YML_KEY_COUNT; i++) {
             size_t length = strlen(keys[i]);
-            if (values[i] == NULL && strncmp(text, keys[i], length) == 0) {
-                values[i] = plain_value(text + length);
+            if (strncmp(text, keys[i], length) == 0) {
+                found = true;
+                if (values[i] == NULL) {
+                    values[i] = plain_value(text + length);
+                }
             }
         }
     }
@@ -1709,18 +1733,24 @@ static char *read_database_yml_url(const char *dir, const char *section)
     char *values[YML_KEY_COUNT] = {0};
     char *merge = NULL;
     read_yml_section(file, section, NULL, values, &merge);
-    if (merge != NULL) {
-        read_yml_section(file, "", merge, values, NULL);
+    // An anchor may merge another one; the limit stops a cycle.
+    for (int i = 0; merge != NULL && i < 8; i++) {
+        char *next = NULL;
+        read_yml_section(file, "", merge, values, &next);
         free(merge);
+        merge = next;
     }
+    free(merge);
     fclose(file);
 
     char *url = NULL;
     if (values[YML_URL] != NULL) {
         url = values[YML_URL];
         values[YML_URL] = NULL;
-    } else if (values[YML_DATABASE] != NULL && values[YML_ADAPTER] != NULL &&
-               strcmp(values[YML_ADAPTER], "sqlite3") == 0) {
+    } else if (values[YML_DATABASE] != NULL &&
+               (values[YML_ADAPTER] != NULL ? strcmp(values[YML_ADAPTER], "sqlite3") == 0 :
+                // An ERB adapter cannot be read; the file name tells.
+                strstr(values[YML_DATABASE], ".sqlite") != NULL)) {
         size_t size = 0;
         FILE *output = open_memstream(&url, &size);
         if (output != NULL) {
@@ -2074,6 +2104,9 @@ static int dump_database(const char *url, const char *worktree_url, const char *
 static int copy_sqlite_database(const Project *project, const char *worktree,
                                 const DatabaseEnv *env, const char *source)
 {
+    if (strcmp(strrchr(source, '/'), "/:memory:") == 0) {
+        return 0; // Every process already has its own.
+    }
     if (access(source, F_OK) != 0) {
         fprintf(stderr, "mrsk: SQLite database %s does not exist\n", source);
         return 1;
@@ -2099,6 +2132,9 @@ static int copy_sqlite_database(const Project *project, const char *worktree,
         status = run_process(mkdir_command, false);
         if (status == 0) {
             status = run_process((char *const *)command, false);
+            if (status != 0) {
+                unlink(file); // sqlite3 leaves an empty file, which would pass for a copy.
+            }
         }
         if (status == 0) {
             printf("Created database %s\n", file);
@@ -3386,21 +3422,24 @@ static int command_bump_migration_version(Project *project, int argc, char **arg
         return 1;
     }
 
-    // A PostgreSQL database named only in database.yml is shared, so it is left alone.
-    char *url = read_env_database_url(rails, ".env");
-    if (url == NULL) {
-        url = read_database_yml_url(rails, development->name);
+    // Only this checkout's own database is updated: a SQLite file inside the Rails root, or
+    // the PostgreSQL database in its .env.
+    const char *database[SQL_COMMAND_SIZE] = {NULL};
+    char *url = project_database_url(rails, development);
+    char *file = url != NULL ? sqlite_path(url, rails) : NULL;
+    if (file != NULL) {
+        size_t length = strlen(rails);
+        if (strncmp(file, rails, length) == 0 && file[length] == '/' && access(file, F_OK) == 0) {
+            sql_command(database, url, file, NULL);
+        }
+    } else {
+        free(url);
+        url = read_env_database_url(rails, ".env");
         if (url != NULL && !sqlite_url(url)) {
-            free(url);
-            url = NULL;
+            sql_command(database, url, NULL, NULL);
         }
     }
-    char *file = url != NULL ? sqlite_path(url, rails) : NULL;
     free(rails);
-    const char *database[SQL_COMMAND_SIZE] = {NULL};
-    if (url != NULL && (file != NULL ? access(file, F_OK) == 0 : !sqlite_url(url))) {
-        sql_command(database, url, file, NULL);
-    }
     const char *command[SQL_COMMAND_SIZE + 6] = {
         "ruby", "-e",
         "abort 'mrsk: db/migrate not found in the Rails root' unless Dir.exist?('db/migrate')\n"

@@ -408,7 +408,8 @@ the development database. It takes the source database from the
 `DATABASE_URL` environment variable, then `DATABASE_URL` in the main
 checkout's `.env`, then the `development` section of the main checkout's
 `config/database.yml` (its `url`, or `database` with `adapter`, `username`, `password`,
-`host` and `port`, following one `<<: *anchor` merge; ERB values are ignored).
+`host` and `port`, following `<<: *anchor` merges; ERB values are ignored, and
+of several databases the first is read).
 `.env`, `config/database.yml`, `db/migrate` and `tmp/` are read in the Rails
 root (see `rails_root`). The adapter is picked as Rails does: a `sqlite3:` URL or
 `adapter: sqlite3` means SQLite, anything else PostgreSQL.
@@ -465,8 +466,9 @@ keeping their relative order. Tracked
 files move with `git mv`, so the rename is staged. When the worktree `.env`
 defines `DATABASE_URL`, matching `schema_migrations` rows are updated through
 `psql` in one transaction before the files move, so an applied migration is not
-re-run; a failing update only prints a yellow warning. A SQLite database is
-updated the same way through `sqlite3`, also when only `config/database.yml` names it. Nothing is renamed when a
+re-run; a failing update only prints a yellow warning. A SQLite file
+inside the Rails root is updated the same way through `sqlite3`, also when only
+`config/database.yml` names it. Nothing is renamed when a
 target file already exists.
 
 `dbst` is a fast `bin/rails db:migrate:status`. It first prints the database it

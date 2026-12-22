@@ -643,6 +643,67 @@ applied "$lite/300/storage/development.sqlite3" 20260805000000
 "$MRSK_BIN" 300 -d
 (cd "$lite/300" && "$MRSK_BIN" dbst) | grep -q 20260805000000
 "$MRSK_BIN" remove 300
+
+# A failed copy must not leave an empty file that the next run takes for the database.
+"$MRSK_BIN" 301
+mv "$lite/main/storage/development.sqlite3" "$lite/kept.sqlite3"
+printf 'this is not a database, only text that is long enough to be read as one' \
+    > "$lite/main/storage/development.sqlite3"
+if "$MRSK_BIN" 301 -d 2>/dev/null; then
+    echo "expected a failed SQLite copy to fail" >&2
+    exit 1
+fi
+test ! -e "$lite/301/storage/development.sqlite3"
+mv "$lite/kept.sqlite3" "$lite/main/storage/development.sqlite3"
+"$MRSK_BIN" 301 -d
+test -s "$lite/301/storage/development.sqlite3"
+
+# bump-migration-version leaves a SQLite file outside the checkout alone.
+touch "$lite/301/db/migrate/20260804000000_mine.rb"
+applied "$lite/ab s.sqlite3" 20260804000000
+applied "$lite/301/storage/development.sqlite3" 20260804000000
+(cd "$lite/301" && DATABASE_URL="sqlite3:$lite/ab%20s.sqlite3" "$MRSK_BIN" bump-migration-version)
+for file in "$lite/ab s.sqlite3" "$lite/301/storage/development.sqlite3"; do
+    sqlite3 -init /dev/null "$file" 'SELECT version FROM schema_migrations' 2>/dev/null |
+        grep -qx 20260804000000
+done
+"$MRSK_BIN" remove --force 301
+
+# The first database decides the adapter, through chained merges; an ERB adapter falls back to
+# the file name; each process has its own :memory: database.
+yml="$lite/main/config/database.yml"
+cat > "$yml" <<'EOF'
+base: &base
+  adapter: postgresql
+default: &default
+  <<: *base
+development:
+  primary: # main
+    <<: *default
+    database: app_development
+  cache:
+    adapter: sqlite3
+    database: storage/cache.sqlite3
+EOF
+(cd "$lite/main" && "$MRSK_BIN" dbst) | grep -qx 'Database: app_development (PostgreSQL)'
+cat > "$yml" <<'EOF'
+default: &default
+  adapter: <%= ENV.fetch("DB_ADAPTER", "sqlite3") %>
+development:
+  pragmas:
+    cache_size: 2000
+  <<: *default
+  database: storage/development.sqlite3
+test:
+  adapter: sqlite3
+  database: ":memory:"
+EOF
+(cd "$lite/main" && "$MRSK_BIN" dbst) | grep -qx 'Database: storage/development.sqlite3 (SQLite)'
+git -C "$lite/main" commit -qam memory
+: > "$PSQL_LOG"
+"$MRSK_BIN" new -d lite/memory
+test -s "$lite/lite-memory/storage/development.sqlite3"
+"$MRSK_BIN" remove lite/memory
 test ! -s "$PSQL_LOG"
 
 echo "database e2e passed"
