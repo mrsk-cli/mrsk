@@ -11,7 +11,7 @@ commands for common tasks.
 - Keep each task in its own directory, without a second clone
 - Copy selected local files, such as `.env`, into new worktrees
 - Jump to numbered task branches with an optional zsh shortcut
-- Add a separate PostgreSQL database for Rails work, or run an AI code review,
+- Add a separate PostgreSQL or SQLite database for Rails work, or run an AI code review,
   when you need those features
 
 The core CLI is written in POSIX C and runs on macOS and Linux.
@@ -30,8 +30,8 @@ The core CLI is written in POSIX C and runs on macOS and Linux.
 | Change directory with `mrsk 2491` | zsh and the shell integration below; explicit commands work without it |
 | AI review | `ocr`, Git 2.41 or newer, and an LLM provider and model configured for a full review |
 | Build from source | Make, a C11 compiler, and Go 1.25.5 or newer for the bundled `ocr` |
-| Run the test suite | Build tools above, zsh, and Ruby; run as a regular user |
-| Extra commands | Vim for `configure`; Ruby for Rails migration helpers and `redmine --show`; `psql` for database features; `xdg-open` for `redmine` on Linux |
+| Run the test suite | Build tools above, zsh, Ruby, and `sqlite3`; run as a regular user |
+| Extra commands | Vim for `configure`; Ruby for Rails migration helpers and `redmine --show`; `psql` or `sqlite3` for database features; `xdg-open` for `redmine` on Linux |
 | macOS-only commands | `open` uses Terminal; `updater` uses launchd and may run Bundler and Rails |
 
 Homebrew and APT install the review helper too. APT requires Git 2.41 or newer
@@ -144,12 +144,12 @@ eval "$(command mrsk shell-init)"
 Install the build tools and the programs `mrsk` runs:
 
 ```sh
-sudo apt install git make gcc golang-go ca-certificates zsh ruby
+sudo apt install git make gcc golang-go ca-certificates zsh ruby sqlite3
 sudo apt install vim postgresql-client xdg-utils
 ```
 
 The second line is optional: `configure` opens Vim, the database commands run
-`psql`, and `redmine` opens the browser through `xdg-open`.
+`psql` for PostgreSQL apps, and `redmine` opens the browser through `xdg-open`.
 
 Build, test and install as a regular user, not root:
 
@@ -407,10 +407,14 @@ checks that they build.
 the development database. It takes the source database from the
 `DATABASE_URL` environment variable, then `DATABASE_URL` in the main
 checkout's `.env`, then the `development` section of the main checkout's
-`config/database.yml` (its `url`, or `database` with `username`, `password`,
-`host` and `port`, following one `<<: *anchor` merge; ERB values are ignored).
+`config/database.yml` (its `url`, or `database` with `adapter`, `username`, `password`,
+`host` and `port`, following `<<: *anchor` merges; ERB values are ignored, and
+of several databases the first is read).
 `.env`, `config/database.yml`, `db/migrate` and `tmp/` are read in the Rails
-root (see `rails_root`). It runs
+root (see `rails_root`). The adapter is picked as Rails does: a `sqlite3:` URL or
+`adapter: sqlite3` means SQLite, anything else PostgreSQL.
+
+For PostgreSQL it runs
 `CREATE DATABASE "<db>_<worktree-name>" TEMPLATE "<db>"` through `psql`, and
 rewrites `DATABASE_URL` in the worktree's `.env` to point at the copy. If the source database has active connections (a
 Rails server, a console, an IDE), the template copy fails and `mrsk` copies it
@@ -418,6 +422,12 @@ with `pg_dump -Fc` and `pg_restore --no-owner` instead, which is slower but
 leaves those connections alone. `remove` and
 `delete_all` drop a worktree's own databases after the worktree is removed, and
 `list` marks such worktrees with `[database: <name>]`.
+
+For SQLite each worktree already has its own file when the path is relative to
+the Rails root, as in `storage/development.sqlite3`. `new -d` fills it from the main checkout
+with `sqlite3`'s `.backup`, which is safe while Rails is running, and leaves
+`.env` alone. The file is deleted with the worktree, so `prune` has nothing to do.
+An absolute path is shared by all worktrees, and `new -d` refuses it.
 
 With `test` in the project's `databases` list, `new -d` also copies the test
 database, so tests in each worktree run in isolation. Its source is
@@ -456,15 +466,19 @@ keeping their relative order. Tracked
 files move with `git mv`, so the rename is staged. When the worktree `.env`
 defines `DATABASE_URL`, matching `schema_migrations` rows are updated through
 `psql` in one transaction before the files move, so an applied migration is not
-re-run; a failing `psql` only prints a yellow warning. Nothing is renamed when a
+re-run; a failing update only prints a yellow warning. A SQLite file
+inside the Rails root is updated the same way through `sqlite3`, also when only
+`config/database.yml` names it. Nothing is renamed when a
 target file already exists.
 
-`dbst` is a fast `bin/rails db:migrate:status`. It prints the last 20
+`dbst` is a fast `bin/rails db:migrate:status`. It first prints the database it
+read, such as `Database: storage/development.sqlite3 (SQLite)`, then the last 20
 migrations (all of them with `--full`) with their up/down state, ID, name, and
 the committer: the part before `@` in the email of whoever added the migration
-file in git. The state comes from `schema_migrations` through `psql`, using the
-same database lookup as [`new -d`](#rails-and-database-tools) in the Rails root of the checkout
-you are in; outside `project_root` and its worktrees it exits with an error.
+file in git. The state comes from `schema_migrations` through `psql` or `sqlite3`, using the
+same database lookup as [`new -d`](#rails-and-database-tools) in the checkout
+you are in. The Rails root is the nearest folder above the current one with
+`config/database.yml`, else the one described under `rails_root`; outside `project_root` and its worktrees it exits with an error.
 Versions applied in the database without a file show as
 `********** NO FILE **********`, like Rails. When `db/schema.rb` writes its
 version with underscores (`2026_09_29_125131`), IDs are shown the same way.

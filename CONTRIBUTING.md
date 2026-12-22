@@ -38,7 +38,8 @@ The [Makefile](Makefile) runs these checks with the built binaries:
 - `tests/updater_e2e.sh`: updater behavior on macOS only
 
 The tests use temporary directories and test repositories. Database tests use
-fake `psql` and Rails commands; they do not prove a real database setup works.
+fake `psql` and Rails commands and a real `sqlite3`; they do not prove a real
+PostgreSQL setup works.
 On macOS, `make test` also builds and signs the updater app.
 
 For a focused check after building, use the same binary paths as the Makefile:

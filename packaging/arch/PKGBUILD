@@ -10,10 +10,11 @@ depends=('glibc' 'bash' 'git>=2.41' 'ca-certificates')
 optdepends=('zsh: worktree navigation shell hook'
             'ruby: Rails migration helpers'
             'vim: edit configuration with mrsk configure'
-            'postgresql-libs: database commands (psql)'
+            'postgresql-libs: PostgreSQL database commands (psql)'
+            'sqlite: SQLite database commands (sqlite3)'
             'xdg-utils: open Redmine links')
 makedepends=('go>=1.25.5')
-checkdepends=('ruby' 'zsh')
+checkdepends=('ruby' 'sqlite' 'zsh')
 options=('!debug')
 source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
 sha256sums=('869015ca1b8fe28d3a4e723636058bd3f9bf7bef9e872583b5c8aeeebe3a3227')
